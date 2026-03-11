@@ -1,0 +1,14 @@
+# Runtime dependencies for the time-domain simulator.
+numpy
+scipy
+pandas
+matplotlib
+jax[cpu]
+equinox
+lineax
+optimistix
+diffrax
+pandapower
+numba
+tqdm
+lxml

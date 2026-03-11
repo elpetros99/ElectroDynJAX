@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "time-domain-differentiable"
+version = "0.1.0"
+description = "Differentiable time-domain power system simulator with static computational graphs (RPNN)"
+readme = "README.md"
+authors = [
+    {name = "Petros Ellinas", email = "48647228+elpetros99@users.noreply.github.com"}
+]
+license = {text = "MIT"}
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Scientific/Engineering",
+]
+requires-python = ">=3.8"
+dependencies = [
+    "numpy",
+    "scipy",
+    "pandas",
+    "matplotlib",
+    "jax",
+    "equinox",
+    "lineax",
+    "optimistix",
+    "diffrax",
+    "pandapower",
+    "numba",
+    "tqdm",
+    "lxml",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov",
+    "black",
+    "flake8",
+    "mypy",
+]
+gpu = [
+    "jax[cuda11_pip]",
+]
+pytorch = [
+    "torch",
+]
+all = [
+    "time-domain-differentiable[dev,gpu,pytorch]",
+]
+
+[project.urls]
+Homepage = "https://github.com/elpetros99/time_domain_differentiable"
+Documentation = "https://github.com/elpetros99/time_domain_differentiable/blob/main/README.md"
+Repository = "https://github.com/elpetros99/time_domain_differentiable"
+Issues = "https://github.com/elpetros99/time_domain_differentiable/issues"
+
+[tool.setuptools]
+packages = ["time_domain_differentiable"]
+
+[tool.setuptools.package-data]
+time_domain_differentiable = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py", "*_test.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+
+[tool.black]
+line-length = 100
+target-version = ['py38', 'py39', 'py310', 'py311']
+
+[tool.mypy]
+python_version = "3.8"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = false
