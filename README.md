@@ -1,5 +1,7 @@
 <div align="center">
 <img src="logo.png" alt="ElectroDynJax Logo" width="400">
+
+  
 # ⚡ ElectroDynJax
 
 ### JAX-native differentiable power-system simulator
