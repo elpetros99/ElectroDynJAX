@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "time-domain-differentiable"
+name = "electrodyn-jax"
 version = "0.1.0"
-description = "Differentiable time-domain power system simulator with static computational graphs (RPNN)"
+description = "ElectroDynJax — JAX-native differentiable power-system simulator with partitioned EMT-RMS co-simulation"
 readme = "README.md"
 authors = [
     {name = "Petros Ellinas", email = "48647228+elpetros99@users.noreply.github.com"}

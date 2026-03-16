@@ -778,6 +778,7 @@ def _scan_integration(
             )
 
             def compute_guard(_: None):
+                from .guards import _line_guard_crossing_times  # lazy: avoids circular import
                 step_times = t + collocation * dt
                 guard_times = _line_guard_crossing_times(
                     step_times,

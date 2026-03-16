@@ -93,6 +93,7 @@ class ScenarioExtrema:
     macro_times: np.ndarray
     macro_states: np.ndarray
     dense_times: np.ndarray
+    dense_state_times: np.ndarray
     dense_voltages: np.ndarray
     dense_state_traces: Dict[Tuple[int, int], np.ndarray] | None
     initial_scales: np.ndarray
@@ -413,6 +414,7 @@ def simulate_scenarios(
                 macro_times=macro_times,
                 macro_states=macro_states,
                 dense_times=dense_times_voltage,
+                dense_state_times=dense_times_states,
                 dense_voltages=dense_voltages,
                 dense_state_traces=dense_traces,
                 initial_scales=initial_scales,
@@ -493,7 +495,7 @@ def create_model(dataset: ExtremaDataset, config: SimulationConfig, *, key: Arra
         width_size=config.hidden_width,
         depth=config.hidden_layers,
         activation=jax.nn.swish,
-        final_activation=None,
+        final_activation=lambda x: x,
         key=key,
     )
     return ExtremaPredictor(mlp=mlp)
@@ -651,7 +653,7 @@ def plot_extrema_results(
             if trace is None or trace.shape[1] < 2:
                 continue
             omega_trace = trace[:, 1]
-            plt.plot(scenario.dense_times, omega_trace, label=f"Generator {gen_idx} ω")
+            plt.plot(scenario.dense_state_times, omega_trace, label=f"Generator {gen_idx} ω")
             try:
                 label_index = state_labels.index(f"Bus {gen_idx} omega")
                 omega_pred = preds_vector[voltage_targets + label_index]
@@ -667,7 +669,9 @@ def plot_extrema_results(
     plt.legend()
 
     plt.tight_layout()
-    plt.show()
+    plt.savefig("train_extreme_state_estimator_results.png", dpi=100, bbox_inches="tight")
+    plt.close("all")
+    print("Plot saved to train_extreme_state_estimator_results.png")
 
     print("\nSample of true vs predicted maxima:")
     combined_labels = voltage_labels + state_labels
@@ -703,7 +707,9 @@ def main() -> None:
     plt.title("Training progress")
     plt.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.show()
+    plt.savefig("train_extreme_state_estimator_loss.png", dpi=100, bbox_inches="tight")
+    plt.close("all")
+    print("Loss plot saved to train_extreme_state_estimator_loss.png")
 
     print("\nEvaluating on the held-out scenario ...")
     preds_vector, true_vector = compare_with_ground_truth(dataset, model, eval_scenario)

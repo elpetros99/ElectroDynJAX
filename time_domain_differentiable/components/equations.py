@@ -110,6 +110,59 @@ def sync_classic_currents(
     return sync_dq_to_network(I_d, I_q, delta)
 
 
+def sync_classic_currents_dq(
+    y: Array, V_t: Array, theta: Array,
+    X_d_dash: Array, X_q_dash: Array, Rs: Array,
+) -> tuple[Array, Array]:
+    """d-q axis currents of a classic synchronous generator (rotor frame).
+
+    Returns (I_d, I_q) in the rotor reference frame aligned with rotor angle delta.
+    This is the native representation before transformation to the network frame.
+    """
+    delta, E_d, E_q = y[0], y[2], y[3]
+    return sync_dq_currents(delta, E_d, E_q, V_t, theta, X_d_dash, X_q_dash, Rs)
+
+
+def sync_classic_currents_dq0(
+    y: Array, V_t: Array, theta: Array,
+    X_d_dash: Array, X_q_dash: Array, Rs: Array,
+) -> tuple[Array, Array, Array]:
+    """dq0 currents of a classic synchronous generator (rotor frame + zero sequence).
+
+    Returns (I_d, I_q, I_0) where I_0 = 0 for balanced operation.
+    """
+    I_d, I_q = sync_classic_currents_dq(y, V_t, theta, X_d_dash, X_q_dash, Rs)
+    return I_d, I_q, jnp.zeros_like(I_d)
+
+
+def sync_classic_currents_abc(
+    y: Array, V_t: Array, theta: Array,
+    X_d_dash: Array, X_q_dash: Array, Rs: Array,
+    theta_ref: Array,
+) -> tuple[Array, Array, Array]:
+    """Instantaneous three-phase abc currents of a classic synchronous generator.
+
+    Parameters
+    ----------
+    y : Array
+        State vector [delta, omega, E_d, E_q, P_m, V, theta].
+    V_t, theta : Array
+        Bus voltage magnitude and angle.
+    X_d_dash, X_q_dash, Rs : Array
+        Generator parameters.
+    theta_ref : Array
+        Network reference angle ``omega * t`` [rad].
+
+    Returns
+    -------
+    I_a, I_b, I_c : Array
+        Instantaneous peak-value three-phase currents.
+    """
+    from .transforms import network_dq_to_abc
+    I_D, I_Q = sync_classic_currents(y, V_t, theta, X_d_dash, X_q_dash, Rs)
+    return network_dq_to_abc(I_D, I_Q, theta_ref)
+
+
 # ── Transient synchronous generator ─────────────────────────────────────────
 
 
@@ -697,3 +750,171 @@ def inverter_avg_dynamics_vec(t: Array, y: Array, param_vec: Array, v_bus: Array
         param_vec[11], param_vec[12], param_vec[13], param_vec[14],
         param_vec[15], param_vec[16],
     )
+
+
+# ── abc / dq0 interface helpers ───────────────────────────────────────────────
+# These compute component currents in the abc or dq0 representation.
+# They are thin wrappers that call the existing physics functions and apply
+# the reference-frame transforms from :mod:`.transforms`.
+
+
+def sync_transient_currents_dq(
+    y: Array, V_t: Array, theta: Array,
+    X_d_dash: Array, X_q_dash: Array, Rs: Array,
+) -> tuple[Array, Array]:
+    """d-q axis currents of a transient synchronous generator (rotor frame).
+
+    States: [delta, omega, E_d, E_q, E_fd, P_m, x_pss, V, theta]
+    Returns (I_d, I_q) in the rotor reference frame.
+    """
+    delta, E_d, E_q = y[0], y[2], y[3]
+    return sync_dq_currents(delta, E_d, E_q, V_t, theta, X_d_dash, X_q_dash, Rs)
+
+
+def sync_transient_currents_dq0(
+    y: Array, V_t: Array, theta: Array,
+    X_d_dash: Array, X_q_dash: Array, Rs: Array,
+) -> tuple[Array, Array, Array]:
+    """dq0 currents of a transient synchronous generator (rotor frame + zero seq)."""
+    I_d, I_q = sync_transient_currents_dq(y, V_t, theta, X_d_dash, X_q_dash, Rs)
+    return I_d, I_q, jnp.zeros_like(I_d)
+
+
+def sync_transient_currents_abc(
+    y: Array, V_t: Array, theta: Array,
+    X_d_dash: Array, X_q_dash: Array, Rs: Array,
+    theta_ref: Array,
+) -> tuple[Array, Array, Array]:
+    """Instantaneous abc currents of a transient synchronous generator.
+
+    Parameters
+    ----------
+    y : Array
+        State vector [delta, omega, E_d, E_q, E_fd, P_m, x_pss, V, theta].
+    V_t, theta : Array
+        Bus voltage magnitude and angle.
+    X_d_dash, X_q_dash, Rs : Array
+        Generator parameters.
+    theta_ref : Array
+        Network reference angle ``omega * t`` [rad].
+
+    Returns
+    -------
+    I_a, I_b, I_c : Array
+        Instantaneous peak-value three-phase currents.
+    """
+    from .transforms import network_dq_to_abc
+    delta, E_d, E_q = y[0], y[2], y[3]
+    I_d, I_q = sync_dq_currents(delta, E_d, E_q, V_t, theta, X_d_dash, X_q_dash, Rs)
+    I_D, I_Q = sync_dq_to_network(I_d, I_q, delta)
+    return network_dq_to_abc(I_D, I_Q, theta_ref)
+
+
+def inverter_gfl_currents_dq(
+    y: Array,
+) -> tuple[Array, Array]:
+    """d-q axis output currents of a GFL LCL inverter (PLL frame).
+
+    The GFL inverter's output current (i2_d, i2_q) is naturally expressed in
+    the PLL rotating reference frame.  These are the states at indices 2 and 3.
+
+    Returns (i2_d, i2_q) – the filter output current in PLL frame.
+    """
+    return y[2], y[3]
+
+
+def inverter_gfl_currents_dq0(
+    y: Array,
+) -> tuple[Array, Array, Array]:
+    """dq0 output currents of a GFL LCL inverter (PLL frame + zero sequence)."""
+    i2_d, i2_q = inverter_gfl_currents_dq(y)
+    return i2_d, i2_q, jnp.zeros_like(i2_d)
+
+
+def inverter_gfl_currents_abc(
+    y: Array,
+    theta_ref: Array,
+) -> tuple[Array, Array, Array]:
+    """Instantaneous abc output currents of a GFL LCL inverter.
+
+    The PLL angle in the network frame is ``theta_pll = theta_bus + delta_pll``
+    where ``theta_bus`` is the bus voltage angle (y[-1]) and
+    ``delta_pll`` is y[8].
+
+    Parameters
+    ----------
+    y : Array
+        State vector [i1_d, i1_q, i2_d, i2_q, v_c_d, v_c_q,
+                      xi_id, xi_iq, delta_pll, xi_pll, ..., V, theta].
+    theta_ref : Array
+        Network reference angle ``omega * t`` [rad].
+
+    Returns
+    -------
+    I_a, I_b, I_c : Array
+        Instantaneous peak-value three-phase output currents.
+    """
+    from .transforms import network_dq_to_abc
+    i2_d, i2_q = y[2], y[3]
+    delta_pll = y[8]
+    # theta_bus stored in last state slot (index -1 in the padded state)
+    theta_bus = y[-1]
+    theta_pll = theta_bus + delta_pll
+    I_D, I_Q = inverter_gfl_currents(i2_d, i2_q, delta_pll, theta_bus)
+    return network_dq_to_abc(I_D, I_Q, theta_ref)
+
+
+def motor_currents_dq(
+    y: Array, V_t: Array, theta: Array,
+    Rs: Array, X_prime: Array,
+) -> tuple[Array, Array]:
+    """d-q axis currents of an induction motor (network frame).
+
+    Returns (I_d, I_q) — note: for the induction motor the D-Q currents are
+    already in the network stationary frame (no rotating reference frame).
+    The sign convention matches :func:`motor_currents` (negative = consuming).
+    """
+    Ed_prime, Eq_prime = y[0], y[1]
+    Z_sq = Rs ** 2 + X_prime ** 2
+    v1 = Ed_prime - V_t
+    v2 = -Eq_prime
+    Id = (Rs * v1 + X_prime * v2) / Z_sq
+    Iq = (-X_prime * v1 + Rs * v2) / Z_sq
+    return -Id, -Iq
+
+
+def motor_currents_dq0(
+    y: Array, V_t: Array, theta: Array,
+    Rs: Array, X_prime: Array,
+) -> tuple[Array, Array, Array]:
+    """dq0 currents of an induction motor (network frame + zero sequence)."""
+    I_d, I_q = motor_currents_dq(y, V_t, theta, Rs, X_prime)
+    return I_d, I_q, jnp.zeros_like(I_d)
+
+
+def motor_currents_abc(
+    y: Array, V_t: Array, theta: Array,
+    Rs: Array, X_prime: Array,
+    theta_ref: Array,
+) -> tuple[Array, Array, Array]:
+    """Instantaneous abc currents of an induction motor.
+
+    Parameters
+    ----------
+    y : Array
+        State vector [Ed_prime, Eq_prime, slip, ...].
+    V_t, theta : Array
+        Bus voltage magnitude and angle.
+    Rs, X_prime : Array
+        Motor parameters.
+    theta_ref : Array
+        Network reference angle ``omega * t`` [rad].
+
+    Returns
+    -------
+    I_a, I_b, I_c : Array
+        Instantaneous peak-value three-phase currents (negative = consuming).
+    """
+    from .transforms import network_dq_to_abc
+    I_D, I_Q = motor_currents(y[0], y[1], V_t, theta, Rs, X_prime)
+    return network_dq_to_abc(I_D, I_Q, theta_ref)

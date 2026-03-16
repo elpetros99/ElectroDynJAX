@@ -149,26 +149,25 @@ class DCOPFLayer:
         total_load = jnp.sum(load_demand)
         imbalance = total_load - total_gen
 
-        # Adjust generators proportionally to balance
-        # Find generators that can increase (if imbalance > 0)
-        if imbalance > 0:
-            # Need more generation
-            headroom = self.gen_pmax - gen_dispatch
-            total_headroom = jnp.sum(headroom)
-            adjustment = jnp.where(
-                total_headroom > 1e-6,
-                headroom * imbalance / (total_headroom + 1e-8),
-                imbalance / self.n_gen,
-            )
-        else:
-            # Need less generation
-            margin = gen_dispatch - self.gen_pmin
-            total_margin = jnp.sum(margin)
-            adjustment = jnp.where(
-                total_margin > 1e-6,
-                -margin * (-imbalance) / (total_margin + 1e-8),
-                imbalance / self.n_gen,
-            )
+        # Compute potential adjustments for both directions (JAX-traceable, no Python if/else)
+        headroom = self.gen_pmax - gen_dispatch
+        total_headroom = jnp.sum(headroom)
+        margin = gen_dispatch - self.gen_pmin
+        total_margin = jnp.sum(margin)
+
+        # Adjustment when needing more generation (imbalance > 0)
+        adj_up = jnp.where(
+            total_headroom > 1e-6,
+            headroom * imbalance / (total_headroom + 1e-8),
+            jnp.full_like(headroom, imbalance / self.n_gen),
+        )
+        # Adjustment when needing less generation (imbalance <= 0)
+        adj_down = jnp.where(
+            total_margin > 1e-6,
+            -margin * (-imbalance) / (total_margin + 1e-8),
+            jnp.full_like(margin, imbalance / self.n_gen),
+        )
+        adjustment = jnp.where(imbalance > 0, adj_up, adj_down)
 
         gen_dispatch = gen_dispatch + adjustment
 
@@ -305,27 +304,36 @@ def simulate_with_dispatch(
         (times, frequencies): Time array and generator frequencies
     """
     # Update initial state with generator dispatch
-    state = initial_state.copy()
-    for i, bus_idx in enumerate(gen_indices):
-        # Generator P setpoint is typically first state
+    state = jnp.asarray(initial_state)
+    gen_indices_list = [int(idx) for idx in gen_indices]
+    for i, bus_idx in enumerate(gen_indices_list):
         state = state.at[bus_idx, 0, 0].set(gen_dispatch[i])
 
-    # Create simulator
-    sim = Simulator(network=network)
-
-    # Add load step event
+    # Create simulator and build schedule
+    sim = Simulator(network=network, voltage_residual_solver="scan_newton")
     sim.add_step_event(
         bus_idx=event_bus,
         comp_idx=0,
-        indices=[0, 1],  # P, Q
-        deltas=[event_magnitude, event_magnitude * 0.3],  # Assume 0.3 power factor
+        indices=[0, 1],
+        deltas=[event_magnitude, event_magnitude * 0.3],
         T_event=event_time,
     )
+    schedule = sim.prepare_events(duration, num_points)
+    dts, buses, comps, idxs, ev_deltas, masks, ni, nj, dG, dB, masks_net = schedule
 
-    # Run simulation
-    result = sim.run(state, t_final=duration, num_points=num_points)
+    # Run simulation via _run_scan
+    _, _, hist, *_ = sim._run_scan(
+        state, dts, buses, comps, idxs, ev_deltas, masks,
+        ni, nj, dG, dB, masks_net, duration, num_points,
+    )
 
-    return result.t, result.frequencies
+    # Extract times and generator frequencies
+    # hist[0]: (n_steps,), hist[1]: (n_steps, n_coll, n_buses, n_comps, n_states)
+    times = np.asarray(hist[0])  # (n_steps,)
+    gen_omega = np.asarray(hist[1][:, -1, gen_indices_list, 0, 1])  # (n_steps, n_gen)
+    frequencies = gen_omega.T * 60.0  # (n_gen, n_steps) in Hz
+
+    return times, frequencies
 
 
 # ============================================================================
@@ -365,10 +373,10 @@ def compute_loss(
     )
 
     metrics = {
-        "total_loss": float(total_loss),
-        "freq_deviation": float(mean_freq_deviation),
-        "gen_cost": float(gen_cost_loss),
-        "max_freq_dev": float(max_freq_dev),
+        "total_loss": total_loss,
+        "freq_deviation": mean_freq_deviation,
+        "gen_cost": gen_cost_loss,
+        "max_freq_dev": max_freq_dev,
     }
 
     return total_loss, metrics
@@ -405,6 +413,25 @@ def train_dispatch_network(
     print("Training Dispatch Network")
     print("="*70)
 
+    # --- Pre-build simulator and schedule OUTSIDE gradient context ---
+    # (sim.run() calls np.asarray() which breaks JAX tracing)
+    sim = Simulator(network=network, voltage_residual_solver="scan_newton")
+    sim.add_step_event(
+        bus_idx=config.event_bus,
+        comp_idx=0,
+        indices=[0, 1],
+        deltas=[config.event_magnitude, config.event_magnitude * 0.3],
+        T_event=config.event_time,
+    )
+    t_final = config.duration
+    num_points = config.num_points
+    schedule = sim.prepare_events(t_final, num_points)
+    dts, buses, comps, idxs, ev_deltas, masks, ni, nj, dG, dB, masks_net = schedule
+    _run_jit = eqx.filter_jit(sim._run_scan)
+
+    initial_state_jnp = jnp.asarray(initial_state)
+    gen_indices_list = [int(idx) for idx in gen_indices]  # Python ints for static indexing
+
     # Optimizer
     optimizer = optax.adam(config.learning_rate)
     opt_state = optimizer.init(eqx.filter(model, eqx.is_array))
@@ -413,10 +440,10 @@ def train_dispatch_network(
 
     # Generate training data: random load demand vectors
     key = jax.random.PRNGKey(42)
-    n_bus = initial_state.shape[0]
+    n_bus = initial_state_jnp.shape[0]
 
     # Extract base loads
-    base_loads = jnp.abs(initial_state[:, 0, 0])
+    base_loads = jnp.abs(initial_state_jnp[:, 0, 0])
 
     for epoch in range(config.epochs):
         epoch_losses = []
@@ -435,22 +462,26 @@ def train_dispatch_network(
                 # Apply DC-OPF to get feasible dispatch
                 gen_dispatch = dcopf.solve(gen_setpoints, load_demand)
 
-                # Simulate with RPNN
-                times, frequencies = simulate_with_dispatch(
-                    network,
-                    initial_state,
-                    gen_dispatch,
-                    gen_indices,
-                    config.event_bus,
-                    config.event_time,
-                    config.event_magnitude,
-                    config.duration,
-                    config.num_points,
+                # Update initial state with generator dispatch (JAX-compatible)
+                state = initial_state_jnp
+                for i, bus_idx in enumerate(gen_indices_list):
+                    state = state.at[bus_idx, 0, 0].set(gen_dispatch[i])
+
+                # Run simulation via _run_scan (gradient-compatible, no numpy conversion)
+                _, _, hist, *_ = _run_jit(
+                    state, dts, buses, comps, idxs, ev_deltas, masks,
+                    ni, nj, dG, dB, masks_net, t_final, num_points,
                 )
+
+                # Extract generator omega (p.u.) from hist and convert to Hz
+                # hist[1] shape: (n_steps, n_coll, n_buses, n_comps, n_states)
+                # state index 1 = omega for generator components
+                gen_omega = hist[1][:, -1, gen_indices_list, 0, 1]  # (n_steps, n_gen)
+                frequencies_hz = gen_omega * 60.0  # p.u. -> Hz
 
                 # Compute loss
                 total_loss, metrics = compute_loss(
-                    frequencies,
+                    frequencies_hz,
                     gen_dispatch,
                     gen_cost,
                     config,
@@ -619,9 +650,8 @@ def evaluate_and_visualize(
     # Save
     output_path = Path("nn_dcopf_rpnn_results.png")
     plt.savefig(output_path, dpi=150, bbox_inches='tight')
+    plt.close("all")
     print(f"\n   Plot saved to: {output_path}")
-
-    plt.show()
 
     # Print summary
     print("\n" + "="*70)
@@ -674,7 +704,7 @@ def main():
     # Generator parameters (simplified)
     gen_pmin = jnp.array([0.5] * n_gen)  # Min power
     gen_pmax = jnp.array([2.0] * n_gen)  # Max power
-    gen_cost = jnp.array([10.0, 12.0, 15.0][:n_gen])  # Cost coefficients
+    gen_cost = jnp.linspace(10.0, 15.0, n_gen)  # Cost coefficients
 
     # Create DC-OPF layer
     base_loads = jnp.abs(initial_state[:, 0, 0])

@@ -440,8 +440,93 @@ class VoltageResidual(eqx.Module):
             return self._jfnewton_solve(ini, v_prev, t, event_times)
         if solver == "analytical":
             return self._analytical_solve(ini, v_prev, t, event_times)
+        if solver == "scan_newton":
+            return self._scan_newton_solve(ini, v_prev, t, event_times)
         # Default: Optimistix Newton
         return self._newton_solve(ini, v_prev, t, event_times)
+
+    # ── Fixed-iteration scan Newton (differentiable via reverse-mode AD) ─────
+
+    def _scan_newton_solve(self, ini, v_prev, t, event_times):
+        """IFT-Newton solver — fully differentiable via the Implicit Function Theorem.
+
+        This solver provides correct, NaN-free gradients for the converged voltage
+        solution without differentiating through every Newton iteration.
+
+        **Algorithm (two-phase)**
+
+        *Phase 1 — Convergence (no gradient):*
+        Run ``max_iter`` Chord-Newton steps using a fixed Jacobian to find the
+        converged voltage ``v*``.  The entire convergence loop is wrapped in
+        ``stop_gradient`` so that JAX does not trace through it during the
+        backward pass.  This means ``lax.while_loop``-style convergence is
+        safe here.
+
+        *Phase 2 — IFT gradient (one differentiable step):*
+        At the converged point ``v*`` where ``F(v*, ini) ≈ 0``, the Implicit
+        Function Theorem says:
+
+            dv*/d_ini = -J_v^{-1} (∂F/∂ini)
+
+        We realise this by performing ONE Newton step whose gradient flows through
+        the residual ``F(v*, ini)`` with respect to ``ini`` (but NOT through
+        ``v*`` itself, which is already stopped):
+
+            delta = -J^{-1} F(v*, ini)   ← differentiable in ini
+            v_grad = v* + delta
+
+        Then we return a value whose *forward* component equals ``v*`` (correct
+        for the ODE state) but whose *gradient* equals the IFT gradient:
+
+            v_out = stop_grad(v* - v_grad) + v_grad
+
+        This is equivalent to a custom VJP but implemented inline with JAX
+        primitives, avoiding the complexities of ``custom_vjp`` on equinox modules.
+
+        Use ``solver="scan_newton"`` when you need gradients through the
+        simulation, e.g. for parameter optimisation or gradient-based attacks.
+        """
+        y0_default = ini[:, 0, -2:]
+        v0 = v_prev if (v_prev is not None and self.use_warm_start) else y0_default
+        v0_flat = v0.flatten()
+
+        def res_fn(v_flat):
+            return self.residual(
+                self.reconstruct_state(ini, v_flat.reshape((-1, 2)))
+            ).flatten()
+
+        # ── Phase 1: Converge to v* (no gradient through these iterations) ──
+        # Compute J once at the warm start; stop all gradients through the
+        # convergence loop so that JAX's reverse pass ignores it entirely.
+        J_init = jax.lax.stop_gradient(jax.jacobian(res_fn)(v0_flat))
+
+        def chord_step_no_grad(v_flat, _):
+            r = jax.lax.stop_gradient(res_fn(v_flat))
+            delta = jnp.linalg.solve(J_init, -r)
+            return v_flat + delta, r
+
+        v_star_flat, residuals_sg = jax.lax.scan(
+            chord_step_no_grad, v0_flat, None, length=self.max_iter
+        )
+        v_star_flat = jax.lax.stop_gradient(v_star_flat)
+
+        # ── Phase 2: One differentiable step for IFT gradient ──────────────
+        # J is treated as a constant (stop_gradient), so backward only traces
+        # through res_fn(v_star_flat, ini) — the sensitivity of the residual
+        # at the converged point w.r.t. the input state ini.
+        J_star = jax.lax.stop_gradient(jax.jacobian(res_fn)(v_star_flat))
+        r_star = res_fn(v_star_flat)           # differentiable in ini
+        ift_delta = jnp.linalg.solve(J_star, -r_star)
+        v_grad_flat = v_star_flat + ift_delta  # IFT gradient carrier
+
+        # Combine: forward value = v* (converged), gradient = IFT gradient.
+        # stop_grad(v* - v_grad) = stop_grad(-ift_delta) = constant.
+        # So v_out = v* in the forward pass; gradient of v_out = gradient of v_grad.
+        v_out_flat = jax.lax.stop_gradient(v_star_flat - v_grad_flat) + v_grad_flat
+
+        v_out = v_out_flat.reshape((-1, 2))
+        r_out = jax.lax.stop_gradient(r_star.reshape((-1, 2)))
+        return v_out, r_out, jnp.array(self.max_iter, dtype=jnp.int32)
 
     # ── Newton (Optimistix) ──────────────────────────────────────────────
 

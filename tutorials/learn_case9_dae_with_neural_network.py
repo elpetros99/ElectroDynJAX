@@ -237,8 +237,9 @@ class TrajectoryModel(eqx.Module):
 
     def __call__(self, t: Array) -> Array:
         t = jnp.asarray(t, dtype=jnp.float64)
-        t_norm = jnp.atleast_1d(t / self.t_final)
-        mlp_out = self.mlp(t_norm[:, None])
+        t_norm = jnp.atleast_1d(t / self.t_final)   # (T,)
+        # MLP expects (in_size,) = (1,) per sample; vmap over the time batch
+        mlp_out = jax.vmap(self.mlp)(t_norm[:, None])  # (T, state_size)
         base = jnp.broadcast_to(self.base_flat, mlp_out.shape)
         return base + mlp_out
 

@@ -121,10 +121,10 @@ class Simulator:
 
     def __post_init__(self) -> None:  # pragma: no cover - simple wiring
         solver = self.voltage_residual_solver.lower()
-        if solver not in {"newton", "chord", "broyden", "jfnewton", "schur", "schur_refresh", "analytical"}:
+        if solver not in {"newton", "chord", "broyden", "jfnewton", "schur", "schur_refresh", "analytical", "scan_newton"}:
             raise ValueError(
                 "voltage_residual_solver must be 'newton', 'chord', 'broyden', "
-                "'jfnewton', 'schur', 'schur_refresh', or 'analytical'"
+                "'jfnewton', 'schur', 'schur_refresh', 'analytical', or 'scan_newton'"
             )
         object.__setattr__(self, "voltage_residual_solver", solver)
         object.__setattr__(
@@ -1737,3 +1737,228 @@ class Simulator:
         fig.savefig(filename, dpi=300, bbox_inches="tight")
         plt.show()
         plt.close(fig)
+
+    # ------------------------------------------------------------------
+    # abc / dq0 current interface (optional post-processing)
+    # ------------------------------------------------------------------
+
+    def compute_currents_abc_dq0(
+        self,
+        omega: float = 2.0 * np.pi * 60.0,
+        *,
+        theta_ref_series: np.ndarray | None = None,
+    ) -> dict:
+        """Compute abc and dq0 representations of the simulation currents.
+
+        Transforms the stored network-frame (D-Q) currents from
+        :attr:`history` into instantaneous three-phase (abc) and rotating
+        dq0 representations.  This is a post-processing step that runs on
+        NumPy arrays after the simulation and therefore does not affect
+        the JIT-compiled scan loop.
+
+        Parameters
+        ----------
+        omega : float, optional
+            Angular frequency of the network reference angle [rad/s].
+            Default is ``2π × 60`` (60 Hz).
+        theta_ref_series : array-like of shape ``(T,)``, optional
+            Pre-computed network reference angles ``omega * t`` [rad] for
+            each time step in :attr:`history`.  If ``None``, computed as
+            ``omega * times`` where ``times`` are extracted from history.
+
+        Returns
+        -------
+        dict with keys:
+
+        ``"times"``
+            Shape ``(T,)``.  Simulation time instants [s].
+        ``"theta_ref"``
+            Shape ``(T,)``.  Network reference angle ``omega * t`` [rad].
+        ``"i_net_D"`` / ``"i_net_Q"``
+            Shape ``(T, n_buses)``.  Network injection in D-Q (stored basis).
+        ``"i_net_abc"``
+            Shape ``(T, n_buses, 3)``.  Network injection in instantaneous abc.
+        ``"i_net_dq0"``
+            Shape ``(T, n_buses, 3)``.  Network injection in network dq0
+            (= [I_D, I_Q, 0] — identity for the stationary frame).
+        ``"i_cmp_D"`` / ``"i_cmp_Q"``
+            Shape ``(T, n_buses)``.  Component injection in D-Q.
+        ``"i_cmp_abc"``
+            Shape ``(T, n_buses, 3)``.  Component injection in instantaneous abc.
+        ``"i_cmp_dq0"``
+            Shape ``(T, n_buses, 3)``.  Component injection in network dq0.
+
+        Notes
+        -----
+        The abc quantities represent peak-value instantaneous three-phase
+        waveforms at the network reference angle ``theta_ref = omega * t``.
+        For an EMT/RMS cosimulation this corresponds to the physical interface
+        point where phasor-domain RMS quantities cross into the time-domain
+        EMT domain.
+
+        For component-frame dq0 currents (rotor frame, PLL frame, etc.) use
+        :meth:`compute_component_frame_dq0` which reads the rotor or PLL angle
+        directly from the state trajectory.
+
+        Examples
+        --------
+        >>> result = sim.compute_currents_abc_dq0()
+        >>> I_a = result["i_net_abc"][:, :, 0]   # phase-a network injection
+        >>> I_d = result["i_net_dq0"][:, :, 0]   # d-axis (= I_D)
+        """
+        if not self.history:
+            raise RuntimeError(
+                "No simulation history found. Run .run() before calling this method."
+            )
+
+        from ..components.transforms import network_dq_to_abc, network_dq_to_dq0
+
+        times = np.array([entry[0] for entry in self.history])  # (T,)
+        i_net_raw = np.array([entry[2] for entry in self.history])  # (T, n_buses, 2)
+        i_cmp_raw = np.array([entry[3] for entry in self.history])  # (T, n_buses, 2)
+
+        if theta_ref_series is not None:
+            theta_ref = np.asarray(theta_ref_series, dtype=float)
+        else:
+            theta_ref = omega * times  # (T,)
+
+        n_T = len(times)
+        n_buses = i_net_raw.shape[1]
+
+        # Broadcast theta_ref for per-bus computation: (T, n_buses)
+        theta_ref_bc = np.broadcast_to(theta_ref[:, None], (n_T, n_buses))
+
+        I_net_D = i_net_raw[:, :, 0]  # (T, n_buses)
+        I_net_Q = i_net_raw[:, :, 1]  # (T, n_buses)
+        I_cmp_D = i_cmp_raw[:, :, 0]
+        I_cmp_Q = i_cmp_raw[:, :, 1]
+
+        # Network abc — vectorised over all (t, bus) pairs
+        def _to_abc(I_D_2d, I_Q_2d, theta_2d):
+            """(T, n_buses) → (T, n_buses, 3)."""
+            I_a, I_b, I_c = network_dq_to_abc(I_D_2d, I_Q_2d, theta_2d)
+            return np.stack([I_a, I_b, I_c], axis=-1)
+
+        def _to_dq0(I_D_2d, I_Q_2d):
+            """(T, n_buses) → (T, n_buses, 3)."""
+            I_d, I_q, I_0 = network_dq_to_dq0(I_D_2d, I_Q_2d)
+            return np.stack([I_d, I_q, I_0], axis=-1)
+
+        i_net_abc = _to_abc(I_net_D, I_net_Q, theta_ref_bc)
+        i_net_dq0 = _to_dq0(I_net_D, I_net_Q)
+        i_cmp_abc = _to_abc(I_cmp_D, I_cmp_Q, theta_ref_bc)
+        i_cmp_dq0 = _to_dq0(I_cmp_D, I_cmp_Q)
+
+        return {
+            "times": times,
+            "theta_ref": theta_ref,
+            "i_net_D": I_net_D,
+            "i_net_Q": I_net_Q,
+            "i_net_abc": i_net_abc,
+            "i_net_dq0": i_net_dq0,
+            "i_cmp_D": I_cmp_D,
+            "i_cmp_Q": I_cmp_Q,
+            "i_cmp_abc": i_cmp_abc,
+            "i_cmp_dq0": i_cmp_dq0,
+        }
+
+    def compute_component_frame_dq0(
+        self,
+        bus_idx: int,
+        slot_idx: int = 0,
+    ) -> dict:
+        """Compute component-frame dq0 currents for one component from history.
+
+        Unlike :meth:`compute_currents_abc_dq0` which uses the network
+        stationary frame, this method projects the network D-Q currents into
+        the component's own rotating reference frame using the component angle
+        (rotor angle for synchronous generators, PLL angle for inverters).
+
+        Parameters
+        ----------
+        bus_idx : int
+            Bus index of the component.
+        slot_idx : int, optional
+            Slot index within the bus (default 0).
+
+        Returns
+        -------
+        dict with keys:
+
+        ``"times"``
+            Shape ``(T,)``.
+        ``"I_d"`` / ``"I_q"``
+            Shape ``(T,)``.  Component dq currents in the rotating frame.
+        ``"I_0"``
+            Shape ``(T,)``.  Zero sequence (0 for balanced operation).
+        ``"delta"``
+            Shape ``(T,)``.  Component reference angle extracted from state.
+        ``"component_type"``
+            String label of the detected component type.
+
+        Notes
+        -----
+        The component angle is read from the state vector:
+
+        * Synchronous generator (classic/transient): ``delta = state[0]``
+        * GFL inverter (LCL/EMT):
+          ``theta_pll = state[-1] + state[8]``  (bus theta + delta_pll)
+        * Other: falls back to using the bus voltage angle.
+        """
+        from ..components.base import ComponentSubkind
+        from ..components.transforms import network_dq_to_component_dq
+
+        if not self.history:
+            raise RuntimeError(
+                "No simulation history found. Run .run() before calling this method."
+            )
+
+        times = np.array([entry[0] for entry in self.history])
+        states = np.array([entry[1] for entry in self.history])  # (T, n_buses, n_slots, n_states)
+        i_cmp_raw = np.array([entry[3] for entry in self.history])  # (T, n_buses, 2)
+
+        I_cmp_D = i_cmp_raw[:, bus_idx, 0]  # (T,)
+        I_cmp_Q = i_cmp_raw[:, bus_idx, 1]
+
+        # Detect component type to pick the right angle index
+        comp = None
+        if bus_idx < len(self.components) and slot_idx < len(self.components[bus_idx]):
+            comp = self.components[bus_idx][slot_idx]
+
+        subkind = getattr(comp, "subkind", None) if comp is not None else None
+        component_type = "unknown"
+
+        if subkind in (
+            ComponentSubkind.SYNCHRONOUS_MACHINE,
+            ComponentSubkind.SYNCHRONOUS_TRANSIENT,
+        ):
+            # Rotor angle is state index 0
+            delta = states[:, bus_idx, slot_idx, 0]
+            component_type = "synchronous_generator"
+        elif subkind in (
+            ComponentSubkind.INVERTER_GFL_LCL,
+            ComponentSubkind.INVERTER_GFL_LCL_EMT,
+            ComponentSubkind.INVERTER_GFL_AVERAGED,
+        ):
+            # PLL angle: theta_bus (state[-1]) + delta_pll (state[8])
+            n_states = getattr(comp, "n_states", states.shape[-1])
+            delta_pll = states[:, bus_idx, slot_idx, 8]
+            theta_bus = states[:, bus_idx, slot_idx, n_states - 1]
+            delta = theta_bus + delta_pll
+            component_type = "inverter_gfl"
+        else:
+            # Fall back: use bus voltage angle
+            delta = states[:, bus_idx, slot_idx, -1]
+            component_type = "generic"
+
+        I_d, I_q = network_dq_to_component_dq(I_cmp_D, I_cmp_Q, delta)
+        I_0 = np.zeros_like(I_d)
+
+        return {
+            "times": times,
+            "I_d": I_d,
+            "I_q": I_q,
+            "I_0": I_0,
+            "delta": delta,
+            "component_type": component_type,
+        }

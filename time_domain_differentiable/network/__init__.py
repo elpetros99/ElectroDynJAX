@@ -608,7 +608,6 @@ def _dynamics_grouped_by_subkind(
     else:
         masks = precompute_dynamics_masks(subkind_ids)
 
-    _s = lambda x: jnp.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     _zero = jnp.zeros_like(y_batch)
 
     # Map subkind IDs to (mask_key, dynamics_fn)
@@ -626,7 +625,19 @@ def _dynamics_grouped_by_subkind(
     for sid, key, fn in _dispatch:
         if present_subkinds is not None and sid not in present_subkinds:
             continue  # Skip absent types at trace time
-        dy = _s(fn(t, y_batch, param_batch, v_bus_batch))
+        # Use per-component mask to substitute safe parameters for non-matching
+        # buses BEFORE calling the dynamics function.  This prevents division-by-
+        # zero in dynamics denominators (e.g. inertia constant H = 0 for load
+        # buses) which would produce Inf/NaN in the forward pass.  Wrapping the
+        # result in nan_to_num afterward would zero the value but would still
+        # cause ``0 * Inf = NaN`` in the backward pass, breaking jax.grad.
+        # By substituting params=1 for non-matching buses, dynamics are always
+        # computed with valid parameters; the mask zeros the contribution below.
+        bus_mask = masks[key]  # (n_buses,) or (n_buses, 1) boolean
+        # Reshape for broadcasting against param_batch (n_buses, n_params)
+        bus_mask_2d = bus_mask if bus_mask.ndim == 2 else bus_mask[:, None]
+        safe_params = jnp.where(bus_mask_2d, param_batch, jnp.ones_like(param_batch))
+        dy = fn(t, y_batch, safe_params, v_bus_batch)
         result = result + masks[key] * dy
     return result
 

@@ -36,12 +36,17 @@ class ComponentSubkind(IntEnum):
     # SYNCHRONOUS flavours
     SYNCHRONOUS_MACHINE = 10
     SYNCHRONOUS_TRANSIENT = 11
+    # EMT synchronous machines (expose abc interface)
+    EMT_SYNCHRONOUS_MACHINE = 12
+    EMT_SYNCHRONOUS_TRANSIENT = 13
     INVERTER_GFL_LCL = 30
     INVERTER_GFL_LCL_EMT = 31
     INVERTER_GFL_AVERAGED = 32
     # Dynamic loads
     INDUCTION_MOTOR = 40
     DYNAMIC_LOAD = 41
+    # EMT loads
+    EMT_ZIP_LOAD = 42
     # GRID / padding etc.
     GRID_IDLE = 20
     # User-defined custom components (50–99 reserved)
@@ -769,7 +774,9 @@ class Component(eqx.Module):
     )
     # Small parameter vector interpreted by the type-specific kernel
     # e.g. [P, Q, V_ref, alpha] for STATIC_LOAD, or whatever you need
-    param_vec: Array | None = eqx.field(default=None, static=True)
+    # NOTE: must be a non-static leaf so equinox's JIT cache doesn't
+    # try to hash it (JAX arrays are not hashable).
+    param_vec: Array | None = None
     # Multirate/IMEX support
     subcycles: int = eqx.field(default=1, static=True)  # Sub-stepping for stability
     stiff_indices: Optional[Tuple[int, ...]] = eqx.field(default=None, static=True)  # Which states are stiff

@@ -76,7 +76,7 @@ class Plotter:
                 if not mask[bus, slot]:
                     continue
                 kind = int(type_ids[bus, slot])
-                if kind == int(ComponentKind.GENERATOR):
+                if kind == int(ComponentKind.SYNCHRONOUS):
                     omega = self.states[:, bus, slot, 1]
                     frequencies[f"gen_bus{bus}"] = omega * 60.0  # p.u. -> Hz
         return frequencies
@@ -94,7 +94,7 @@ class Plotter:
                 if not mask[bus, slot]:
                     continue
                 kind = int(type_ids[bus, slot])
-                if kind == int(ComponentKind.GENERATOR):
+                if kind == int(ComponentKind.SYNCHRONOUS):
                     theta = self.states[:, bus, slot, 2]
                     angles[f"gen_bus{bus}"] = theta * 180 / np.pi
         return angles

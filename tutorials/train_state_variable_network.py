@@ -334,7 +334,7 @@ def create_model(dataset: Dataset, config: SimulationConfig, *, key: Array) -> F
         width_size=config.hidden_width,
         depth=config.hidden_layers,
         activation=jax.nn.swish,
-        final_activation=None,
+        final_activation=lambda x: x,
         key=key,
     )
     return FrequencyPredictor(mlp=mlp)
@@ -419,7 +419,7 @@ def autoregressive_forecast(
         p_window = p_load[idx - window : idx]
         q_window = q_load[idx - window : idx]
         features = _prepare_feature_window(omega_window, p_window, q_window, dataset)
-        pred = model(features[None, :]).squeeze(0)
+        pred = model(features)
         denorm = np.array(denormalise_omegas(pred, dataset))
         trajectory.append(denorm)
 
@@ -467,7 +467,9 @@ def plot_results(
     plt.grid(True, alpha=0.3)
 
     plt.tight_layout()
-    plt.show()
+    plt.savefig("train_state_variable_network_results.png", dpi=100, bbox_inches="tight")
+    plt.close("all")
+    print("Plot saved to train_state_variable_network_results.png")
 
 
 # ---------------------------------------------------------------------------

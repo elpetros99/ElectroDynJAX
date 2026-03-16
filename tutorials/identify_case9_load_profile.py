@@ -98,7 +98,7 @@ def _build_case9(config: IdentificationConfig) -> Tuple[Simulator, Array, Dict[s
     generator_indices = tuple(keep_map[bus] for bus in gen_buses)
     load_indices = tuple(keep_map[bus] for bus in load_buses)
 
-    simulator = Simulator(network=network, verbose=False)
+    simulator = Simulator(network=network, verbose=False, voltage_residual_solver="scan_newton")
     initial_state = jnp.asarray(initial_state)
 
     payload = {

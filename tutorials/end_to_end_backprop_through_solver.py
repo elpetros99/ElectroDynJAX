@@ -129,7 +129,7 @@ from the final objective all the way back through the entire simulation.
 
     # Create simulator
     print("Creating simulator...")
-    sim = Simulator(network=network)
+    sim = Simulator(network=network, voltage_residual_solver="scan_newton")
 
     # Add disturbance event
     sim.add_step_event(
@@ -139,6 +139,15 @@ from the final objective all the way back through the entire simulation.
         deltas=[0.3],
         T_event=0.3,
     )
+
+    # Pre-build the event schedule OUTSIDE the gradient context.
+    # sim.run() calls _history_to_numpy (np.asarray) which breaks JAX tracing.
+    # Instead we use _run_scan directly with the pre-built schedule.
+    initial_state = jnp.asarray(initial_state)
+    t_final, num_points = 1.0, 101
+    schedule = sim.prepare_events(t_final, num_points)
+    dts, buses, comps, idxs, ev_deltas, masks, ni, nj, dG, dB, masks_net = schedule
+    _run_jit = eqx.filter_jit(sim._run_scan)
 
     # Initialize neural controller
     print("Initializing neural controller...")
@@ -157,7 +166,10 @@ from the final objective all the way back through the entire simulation.
         """Compute loss by running full simulation with controller's actions.
 
         Gradient flow:
-        loss ← max_freq ← simulation_result ← sim.run ← load_scales ← controller
+        loss ← max_freq ← simulation_result ← _run_scan ← load_scales ← controller
+
+        We call sim._run_scan directly (bypassing sim.run's numpy conversion) so
+        that JAX can trace through the simulation for automatic differentiation.
         """
         # Extract generator initial states
         gen_states = initial_state[:3, 0, :2]  # 3 generators, delta and omega
@@ -167,20 +179,19 @@ from the final objective all the way back through the entire simulation.
         load_multipliers = controller(gen_states_flat)  # [3] in [0, 1]
         load_scales = 0.5 + load_multipliers  # Scale to [0.5, 1.5]
 
-        # Apply load scaling
+        # Apply load scaling to initial state
         modified_state = initial_state.at[3:, 0, 0].multiply(load_scales)
         modified_state = modified_state.at[3:, 0, 1].multiply(load_scales)
 
-        # RUN FULL SIMULATION (this is where gradients flow through 100+ timesteps!)
-        result = sim.run(modified_state, t_final=1.0, num_points=101)
+        # RUN FULL SIMULATION via _run_scan (gradients flow through 100+ timesteps!)
+        _, _, hist, *_ = _run_jit(
+            modified_state, dts, buses, comps, idxs, ev_deltas, masks,
+            ni, nj, dG, dB, masks_net, t_final, num_points,
+        )
 
-        # Extract frequencies from all timesteps
-        frequencies = []
-        for entry in sim.history:
-            state = entry[1]
-            omega = state[:3, 0, 1]  # Generator rotor speeds
-            frequencies.append(omega)
-        frequencies = jnp.array(frequencies)
+        # hist[1] shape: (n_steps, n_coll, n_buses, n_comps, n_states)
+        # Extract omega (state index 1) for the 3 generators (buses 0-2)
+        frequencies = hist[1][:, -1, :3, 0, 1]  # (n_steps, 3)
 
         # Objective: minimize peak frequency deviation
         freq_dev = jnp.abs(frequencies - 1.0)  # Deviation from nominal (1.0 p.u.)
@@ -256,7 +267,7 @@ Traditional approach would require adjoint equations (manual derivation).
     )
 
     # Create simulator
-    sim = Simulator(network=network)
+    sim = Simulator(network=network, voltage_residual_solver="scan_newton")
 
     # Add event
     sim.add_step_event(
@@ -267,18 +278,21 @@ Traditional approach would require adjoint equations (manual derivation).
         T_event=0.2,
     )
 
-    # Generate "true" measurements (simulate with known loads)
-    print("\nGenerating synthetic measurements (simulating true system)...")
-    true_result = sim.run(initial_state, t_final=0.5, num_points=51)
+    # Pre-build schedule outside the gradient context
+    initial_state = jnp.asarray(initial_state)
+    t_final2, num_points2 = 0.5, 51
+    schedule2 = sim.prepare_events(t_final2, num_points2)
+    dts2, buses2, comps2, idxs2, ev_deltas2, masks2, ni2, nj2, dG2, dB2, masks_net2 = schedule2
+    _run_jit2 = eqx.filter_jit(sim._run_scan)
 
-    # Extract voltage measurements
-    measured_voltages = []
-    for entry in sim.history:
-        state = entry[1]
-        voltages = state[:, 0, -2]  # Bus voltage magnitudes
-        measured_voltages.append(voltages)
-    measured_voltages = jnp.array(measured_voltages)
-    print(f"  Collected {len(measured_voltages)} voltage snapshots")
+    # Generate "true" measurements (simulate with known loads, outside grad context)
+    print("\nGenerating synthetic measurements (simulating true system)...")
+    _, _, hist_true, *_ = _run_jit2(
+        initial_state, dts2, buses2, comps2, idxs2, ev_deltas2, masks2,
+        ni2, nj2, dG2, dB2, masks_net2, t_final2, num_points2,
+    )
+    measured_voltages = hist_true[1][:, -1, :, 0, -2]  # (n_steps, n_buses)
+    print(f"  Collected {measured_voltages.shape[0]} voltage snapshots")
 
     # Now "forget" the true loads and try to learn them
     print("\nInitializing load estimates (random guess)...")
@@ -298,21 +312,19 @@ Traditional approach would require adjoint equations (manual derivation).
         """Simulate with estimated loads and compare to measurements.
 
         Gradient flow:
-        loss ← MSE ← predicted_voltages ← simulation ← load_params
+        loss ← MSE ← predicted_voltages ← _run_scan ← load_params
+
+        Uses _run_scan directly so JAX can differentiate through the simulation.
         """
         # Apply estimated loads to initial state
         modified_state = initial_state.at[3:, 0, :2].set(load_params)
 
         # Simulate (GRADIENTS FLOW THROUGH THIS!)
-        result = sim.run(modified_state, t_final=0.5, num_points=51)
-
-        # Extract predicted voltages
-        predicted_voltages = []
-        for entry in sim.history:
-            state = entry[1]
-            voltages = state[:, 0, -2]
-            predicted_voltages.append(voltages)
-        predicted_voltages = jnp.array(predicted_voltages)
+        _, _, hist_pred, *_ = _run_jit2(
+            modified_state, dts2, buses2, comps2, idxs2, ev_deltas2, masks2,
+            ni2, nj2, dG2, dB2, masks_net2, t_final2, num_points2,
+        )
+        predicted_voltages = hist_pred[1][:, -1, :, 0, -2]  # (n_steps, n_buses)
 
         # Mean squared error
         mse = jnp.mean((predicted_voltages - target_voltages)**2)

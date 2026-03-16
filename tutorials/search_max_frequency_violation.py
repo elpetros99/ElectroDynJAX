@@ -96,7 +96,10 @@ def _build_case9(config: OptimisationConfig) -> Tuple[Simulator, Array, Dict[str
     generator_indices = tuple(keep_map[bus] for bus in gen_buses)
     load_indices = tuple(keep_map[bus] for bus in load_buses)
 
-    simulator = Simulator(network=network, verbose=False)
+    # "scan_newton" uses lax.scan (fixed iterations) instead of lax.while_loop
+    # so that jax.grad can differentiate through the voltage Newton solver.
+    simulator = Simulator(network=network, verbose=False,
+                          voltage_residual_solver="scan_newton")
     initial_state = jnp.asarray(initial_state)
 
     payload = {
@@ -256,15 +259,22 @@ def optimise_load_steps(
     objective = lambda s: _max_frequency_deviation(context, s)
     value_and_grad = jax.value_and_grad(objective)
 
+    best_scales = scales
     for iteration in range(config.iterations):
         value, grad = value_and_grad(scales)
+        # Stop if simulation diverged (NaN from near-collapse conditions)
+        if jnp.isnan(value) or jnp.any(jnp.isnan(grad)):
+            print(f"Iteration {iteration + 1:2d}: simulation diverged, stopping early.")
+            break
         trace.append(float(value))
         scales = scales + config.learning_rate * grad
         scales = jnp.clip(scales, config.scale_min, config.scale_max)
+        best_scales = scales
         print(
             f"Iteration {iteration + 1:2d}: peak |omega| = {float(value):.5f} p.u., "
             f"min scale = {float(scales.min()):.3f}, max scale = {float(scales.max()):.3f}"
         )
+    scales = best_scales
 
     scale_matrix = _scale_matrix(context, scales)
     deltas = context.deltas_template * (scale_matrix - 1.0)
@@ -310,7 +320,9 @@ def plot_results(
             f"post-step P = {float(final):.3f} p.u."
         )
 
-    plt.show()
+    plt.savefig("search_max_frequency_violation_results.png", dpi=100, bbox_inches="tight")
+    plt.close("all")
+    print("Plot saved to search_max_frequency_violation_results.png")
 
 
 # ---------------------------------------------------------------------------

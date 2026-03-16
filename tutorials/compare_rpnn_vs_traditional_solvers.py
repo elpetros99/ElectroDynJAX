@@ -246,9 +246,11 @@ def run_rpnn_simulation(config: ComparisonConfig):
     print(f"    Execution time: {run_time:.3f}s")
     print(f"   ℹ️  This is the actual simulation cost")
 
-    # Extract results
-    voltages = result.state[:, :, 0, 2]  # All bus voltages
-    max_voltage_dev = jnp.max(jnp.abs(voltages - 1.0))
+    # Extract results from history (shape: n_timesteps × n_buses × n_comps × n_states)
+    import numpy as np
+    states_all = np.asarray([e[1] for e in sim.history])  # (T, buses, comps, states)
+    voltages = states_all[:, :, 0, -2]  # bus voltage magnitudes (last-2 state slot)
+    max_voltage_dev = jnp.max(jnp.abs(jnp.asarray(voltages) - 1.0))
 
     print(f"\n📈 Results:")
     print(f"   Max voltage deviation: {max_voltage_dev:.6f} p.u.")
@@ -438,33 +440,25 @@ def main():
     # Step 1: Explain architectural differences
     explain_static_vs_dynamic_graphs()
 
-    try:
+    if sys.stdin.isatty():
         input("\n⏸️  Press Enter to run RPNN simulation...")
-    except EOFError:
-        pass
 
     # Step 2: Run RPNN
     rpnn_result, rpnn_time = run_rpnn_simulation(config)
 
     # Step 3: Demonstrate GPU batching
-    try:
+    if sys.stdin.isatty():
         input("\n⏸️  Press Enter to see GPU batching capabilities...")
-    except EOFError:
-        pass
     demonstrate_gpu_batching()
 
     # Step 4: Demonstrate automatic differentiation
-    try:
+    if sys.stdin.isatty():
         input("\n⏸️  Press Enter to see automatic differentiation...")
-    except EOFError:
-        pass
     demonstrate_automatic_differentiation()
 
     # Step 5: Compare compilation strategies
-    try:
+    if sys.stdin.isatty():
         input("\n⏸️  Press Enter to compare compilation strategies...")
-    except EOFError:
-        pass
     compare_compilation_strategies()
 
     # Final summary
